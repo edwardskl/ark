@@ -202,6 +202,20 @@ static int app_memory_setup(const MemoryMap *map)
     return 0;
 }
 
+/* --- The app -----------------------------------------------------------------
+ * Linked into the kernel by build_os.sh. This is the same function the Linux
+ * platform finds in libark.so. */
+
+ARK_APP_UPDATE(ark_app_update);
+
+/* How the app writes messages: one line on the serial port, like the Linux
+ * platform writes one line to the terminal. */
+static void kernel_log(const char *message, size_t length)
+{
+    serial_write(message, length);
+    serial_write("\r\n", 2);
+}
+
 static void app_memory_print(void)
 {
     serial_write("permanent: ", 11);
@@ -225,10 +239,17 @@ static void halt_forever(void)
     }
 }
 
+/* What the app may ask for in one tick. Static: too big for the small stack. */
+#define MAX_SENDS_PER_TICK 1024
+static ArkSend sends[MAX_SENDS_PER_TICK];
+static ArkConnect connects[ARK_MAX_UPSTREAMS];
+
 /* The section name makes kernel.ld put this first, at 0x10000. */
 __attribute__((section(".text.start"))) void kernel_start(void)
 {
     static const char message[] = "hello from ark os\r\n";
+    ArkInput input;
+    ArkOutput output;
     char *p;
 
     /* The disk image only holds code and data, not the zeroed globals.
@@ -247,5 +268,30 @@ __attribute__((section(".text.start"))) void kernel_start(void)
     }
     app_memory_print();
 
-    halt_forever();
+    /* No endpoints: there is no network yet, so config stays empty
+     * (it was zeroed with the other globals) and the app turns its
+     * database routes off. */
+    app_memory.platform.log = kernel_log;
+
+    /* The main loop, like the Linux platform's. With no network driver
+     * nothing happens yet, so every tick has no events, and with no clock
+     * now_ms stays 0. */
+    for (;;) {
+        input.now_ms = 0;
+        input.events = NULL;
+        input.event_count = 0;
+
+        output.sends = sends;
+        output.send_count = 0;
+        output.send_capacity = MAX_SENDS_PER_TICK;
+        output.connects = connects;
+        output.connect_count = 0;
+        output.connect_capacity = ARK_MAX_UPSTREAMS;
+
+        ark_app_update(&app_memory, &input, &output);
+
+        /* Nothing to carry out yet: sends and connects need a network driver. */
+
+        __asm__ volatile("pause"); /* Tell the CPU we're spinning. */
+    }
 }
