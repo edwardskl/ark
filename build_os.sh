@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Usage: ./build_os.sh        build the Ark OS disk image into debug/arkos/
+# Usage: ./build_os.sh        build the Ark OS disk image into debug/arkos/,
+#                             and the kernel's assembly into debug/arkos/asm/
+#                             (kernel.s: from the compiler; kernel.lst: the
+#                             linked kernel with addresses and C lines)
 #        ./build_os.sh run    build it, then boot it in QEMU (quit: Ctrl-A then X)
 #        ./build_os.sh debug  build it, then start QEMU paused, waiting for GDB
 #                             on port 1234. Connect from VS Code ("Debug Ark OS")
@@ -11,9 +14,27 @@
 #        ./build_os.sh asm
 #        ./build_os.sh asm run
 #        ./build_os.sh asm debug
+#
+# Runs on Linux and macOS. On macOS, install the cross tools first:
+#   brew install qemu nasm x86_64-elf-gcc x86_64-elf-binutils x86_64-elf-gdb
 set -euo pipefail
 
 cd "$(dirname "$0")"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    # macOS's own compiler and linker can't make ELF files: use the cross tools.
+    CC=x86_64-elf-gcc
+    LD=x86_64-elf-ld
+    OBJCOPY=x86_64-elf-objcopy
+    OBJDUMP=x86_64-elf-objdump
+    file_size() { stat -f %z "$1"; }
+else
+    CC=gcc
+    LD=ld
+    OBJCOPY=objcopy
+    OBJDUMP=objdump
+    file_size() { stat -c %s "$1"; }
+fi
 
 SRC="src/platform/arkos"
 OUT="debug/arkos"
@@ -35,31 +56,40 @@ fi
 #   -fno-tree-loop-distribute-patterns
 #                        don't turn loops into memset/memcpy calls; our own
 #                        memset is such a loop and would end up calling itself
-KERNEL_FLAGS=(-std=c89 -Wall -Wextra -Wpedantic -g -O0 -Iinclude
-              -fno-tree-loop-distribute-patterns
-              -ffreestanding -nostdinc -isystem "$(gcc -print-file-name=include)"
-              -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables
-              -mno-red-zone -mgeneral-regs-only
-              -nostdlib -static -no-pie -Wl,--build-id=none
-              # The kernel is loaded as one raw block that is writable and
-              # runnable. True, but known: our own page tables will fix it.
-              -Wl,--no-warn-rwx-segments
-              -T "$SRC/kernel.ld")
+KERNEL_CFLAGS=(-std=c89 -O0 -Iinclude
+               -fno-tree-loop-distribute-patterns
+               -ffreestanding -nostdinc -isystem "$($CC -print-file-name=include)"
+               -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables
+               -mno-red-zone -mgeneral-regs-only)
+KERNEL_LDFLAGS=(-nostdlib -static -no-pie -Wl,--build-id=none
+                # The kernel is loaded as one raw block that is writable and
+                # runnable. True, but known: our own page tables will fix it.
+                -Wl,--no-warn-rwx-segments
+                -T "$SRC/kernel.ld")
 
 if [[ "$KERNEL_LANGUAGE" == "asm" ]]; then
     echo "Building kernel (assembly)..."
     # Same linker script as the C kernel, so it lands at 0x10000 too.
     nasm -f elf64 -g -F dwarf "$SRC/kernel.asm" -o "$OUT/kernel.o"
-    ld -m elf_x86_64 -T "$SRC/kernel.ld" -z noexecstack --build-id=none \
+    "$LD" -m elf_x86_64 -T "$SRC/kernel.ld" -z noexecstack --build-id=none \
         "$OUT/kernel.o" -o "$OUT/kernel.elf"
 else
     echo "Building kernel (C)..."
-    gcc "${KERNEL_FLAGS[@]}" "$SRC/kernel.c" -o "$OUT/kernel.elf"
+    "$CC" "${KERNEL_CFLAGS[@]}" -Wall -Wextra -Wpedantic -g "${KERNEL_LDFLAGS[@]}" \
+        "$SRC/kernel.c" -o "$OUT/kernel.elf"
+    # Assembly for reading, like build.sh: same code flags, minus debug info
+    # (which would bury the code), plus comments naming the variables.
+    # Warnings were already shown above.
+    mkdir -p "$OUT/asm"
+    "$CC" "${KERNEL_CFLAGS[@]}" -S -fverbose-asm -w "$SRC/kernel.c" -o "$OUT/asm/kernel.s"
+    # Assembly for debugging: the linked kernel taken apart, with the real
+    # addresses GDB shows (0x10000 and up) and each C line above its code.
+    "$OBJDUMP" -d -S -l --no-show-raw-insn "$OUT/kernel.elf" > "$OUT/asm/kernel.lst"
 fi
 # The boot sector can't read ELF files, so keep only the raw bytes.
-objcopy -O binary "$OUT/kernel.elf" "$OUT/kernel.bin"
+"$OBJCOPY" -O binary "$OUT/kernel.elf" "$OUT/kernel.bin"
 
-KERNEL_SECTORS=$(( ($(stat -c %s "$OUT/kernel.bin") + 511) / 512 ))
+KERNEL_SECTORS=$(( ($(file_size "$OUT/kernel.bin") + 511) / 512 ))
 # The kernel goes at 0x10000 and must stay below 0x80000 (BIOS data is above).
 if ((KERNEL_SECTORS > 896)); then
     echo "ERROR: kernel is $KERNEL_SECTORS sectors, the boot sector loads at most 896"
@@ -71,11 +101,11 @@ echo "Building boot sector..."
 # so GDB can show boot.asm lines, then keep only the raw 512 bytes.
 # The linker places it at 0x7C00, where the BIOS loads it.
 nasm -f elf64 -g -F dwarf -D KERNEL_SECTORS="$KERNEL_SECTORS" "$SRC/boot.asm" -o "$OUT/boot.o"
-ld -m elf_x86_64 -Ttext=0x7C00 -e 0x7C00 -z noexecstack "$OUT/boot.o" -o "$OUT/boot.elf"
-objcopy -O binary -j .text "$OUT/boot.elf" "$OUT/boot.bin"
+"$LD" -m elf_x86_64 -Ttext=0x7C00 -e 0x7C00 -z noexecstack "$OUT/boot.o" -o "$OUT/boot.elf"
+"$OBJCOPY" -O binary -j .text "$OUT/boot.elf" "$OUT/boot.bin"
 
-if (($(stat -c %s "$OUT/boot.bin") != 512)); then
-    echo "ERROR: boot sector is $(stat -c %s "$OUT/boot.bin") bytes, it must be exactly 512"
+if (($(file_size "$OUT/boot.bin") != 512)); then
+    echo "ERROR: boot sector is $(file_size "$OUT/boot.bin") bytes, it must be exactly 512"
     exit 1
 fi
 
@@ -84,6 +114,9 @@ cat "$OUT/boot.bin" "$OUT/kernel.bin" > "$OUT/ark.img"
 truncate -s $(( (1 + KERNEL_SECTORS) * 512 )) "$OUT/ark.img"
 
 echo "Built $OUT/ark.img (kernel: $KERNEL_SECTORS sectors)"
+if [[ "$KERNEL_LANGUAGE" == "c" ]]; then
+    echo "Assembly written to $OUT/asm/kernel.s and $OUT/asm/kernel.lst"
+fi
 
 # -nographic: no window; the serial port prints to this terminal.
 QEMU=(qemu-system-x86_64 -nographic -m 256M -drive file="$OUT/ark.img",format=raw)
