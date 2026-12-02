@@ -7,9 +7,11 @@
 ; For now it:
 ;   1. Clears the BSS (zeroed globals) and moves to its own stack.
 ;   2. Sets up the serial port, so the app can log.
-;   3. Turns on SSE, which compiled C code may use.
-;   4. Gives the app its permanent and transient memory.
-;   5. Calls ark_app_update once, with no events.
+;   3. Sets up handlers for CPU exceptions (exceptions.asm), and a guard
+;      page below the stack, so crashes print what went wrong.
+;   4. Turns on SSE, which compiled C code may use.
+;   5. Gives the app its permanent and transient memory.
+;   6. Calls ark_app_update once, with no events.
 ;
 ; Calling C: the System V convention, which GCC uses.
 ;   - Arguments go in rdi, rsi, rdx, rcx, r8, r9 (in that order).
@@ -21,17 +23,6 @@
 [bits 64]
 
 %include "platform.inc"
-
-COM1 equ 0x3F8                  ; The first serial port. QEMU prints what we send.
-
-; Register offsets from COM1.
-SERIAL_DATA        equ 0        ; Write a byte to send it.
-SERIAL_IRQ_ENABLE  equ 1
-SERIAL_FIFO        equ 2
-SERIAL_LINE_CTRL   equ 3
-SERIAL_MODEM_CTRL  equ 4
-SERIAL_LINE_STATUS equ 5
-SERIAL_TX_EMPTY    equ 0x20     ; Line status bit: ready for the next byte.
 
 ; The memory map the boot sector got from the BIOS. Must match boot.asm.
 ;   0x4000: 2-byte count of entries
@@ -51,12 +42,22 @@ TRANSIENT_MEMORY_SIZE equ 64 * MIB
 APP_MEMORY_SIZE       equ PERMANENT_MEMORY_SIZE + TRANSIENT_MEMORY_SIZE
 LOW_MEMORY_END        equ 1 * MIB    ; Below: BIOS leftovers and the kernel.
 MAPPED_MEMORY_END     equ 1024 * MIB ; boot.asm's page tables stop here.
-PAGE_SIZE             equ 4096
+
+; Paging. Must match boot.asm.
+BOOT_PD_ADDRESS equ 0x3000      ; The level 2 table: 512 entries of 2 MiB.
+PAGE_SIZE       equ 4096
+PAGE_PRESENT    equ 1 << 0
+PAGE_WRITABLE   equ 1 << 1
 
 STACK_SIZE         equ 64 * 1024
 MAX_SENDS_PER_TICK equ 1024     ; Same as the Linux platform.
 
 extern ark_app_update           ; In app.c.
+extern exceptions_init          ; In exceptions.asm.
+extern serial_init              ; In serial.asm.
+extern platform_log
+
+global stack_guard              ; For exceptions.asm, to spot a stack overflow.
 extern kernel_bss_start         ; Set by kernel.ld.
 extern kernel_bss_end
 
@@ -90,7 +91,12 @@ kernel_start:
     mov rsi, hello_message_length
     call platform_log
 
-; --- 3. SSE -------------------------------------------------------------------
+; --- 3. Exceptions and the stack guard ----------------------------------------
+
+    call exceptions_init
+    call paging_init
+
+; --- 4. SSE -------------------------------------------------------------------
 
     ; GCC uses the SSE registers (xmm0-15) for copying memory and for floats.
     ; They start switched off, and the first SSE instruction would crash.
@@ -103,7 +109,7 @@ kernel_start:
     mov cr4, rax
     fninit                      ; Put the FPU in its standard starting state.
 
-; --- 4. App memory ------------------------------------------------------------
+; --- 5. App memory ------------------------------------------------------------
 
     call find_app_memory        ; rax = where the app's memory starts, or 0.
     test rax, rax
@@ -130,7 +136,7 @@ kernel_start:
     mov qword [rdi + ARK_APP_MEMORY_TRANSIENT_SIZE], TRANSIENT_MEMORY_SIZE
     mov qword [rdi + ARK_APP_MEMORY_LOG], platform_log
 
-; --- 5. Call the app ----------------------------------------------------------
+; --- 6. Call the app ----------------------------------------------------------
 
     ; ArkInput: no events yet, and time starts at 0. All zero from the BSS.
     ; ArkOutput: where the app may put sends and connects.
@@ -157,61 +163,44 @@ halt_forever:
 
 section .text
 
-; --- Serial port --------------------------------------------------------------
-; The simplest way to get text out of the machine. QEMU shows it in the
-; terminal, and clouds show it in their "serial console".
+; --- Paging ---------------------------------------------------------------------
 
-; serial_init(): set the port to 115200 baud, 8 bits, no parity, 1 stop bit.
-serial_init:
-    mov dx, COM1 + SERIAL_IRQ_ENABLE
-    mov al, 0x00                ; No interrupts, we poll.
-    out dx, al
-    mov dx, COM1 + SERIAL_LINE_CTRL
-    mov al, 0x80                ; The next two writes set the speed.
-    out dx, al
-    mov dx, COM1 + 0
-    mov al, 0x01                ; Divisor 1 = 115200 baud...
-    out dx, al
-    mov dx, COM1 + 1
-    mov al, 0x00                ; ...(high byte).
-    out dx, al
-    mov dx, COM1 + SERIAL_LINE_CTRL
-    mov al, 0x03                ; 8 bits, no parity, 1 stop bit.
-    out dx, al
-    mov dx, COM1 + SERIAL_FIFO
-    mov al, 0xC7                ; Turn on and clear the buffers.
-    out dx, al
-    mov dx, COM1 + SERIAL_MODEM_CTRL
-    mov al, 0x03                ; Tell the other side we're ready.
-    out dx, al
+; paging_init(): map the first 2 MiB in 4 KiB pages instead of one 2 MiB
+; page, and leave two pages out on purpose. Touching an address that isn't
+; mapped is a page fault, so the bug stops right there, with a message,
+; instead of silently overwriting memory:
+;   - Page 0, so using a NULL pointer faults.
+;   - The guard page right below the stack, so a stack overflow faults.
+; This is the only change to boot.asm's tables: the rest of the first 1 GiB
+; stays in 2 MiB pages.
+paging_init:
+    ; Fill the table: entry i maps page i (address i * 4096) to itself.
+    mov rdi, low_page_table
+    mov rax, PAGE_PRESENT | PAGE_WRITABLE ; Entry 0: address 0 + flags.
+    mov rcx, 512
+.next_entry:
+    mov [rdi], rax
+    add rax, PAGE_SIZE
+    add rdi, 8
+    dec rcx
+    jnz .next_entry
+
+    ; Leave out page 0 and the guard page. An entry of 0 = "not present".
+    mov qword [low_page_table], 0
+    mov rax, stack_guard
+    shr rax, 12                 ; Address -> page number (4096 = 2^12).
+    mov qword [low_page_table + rax * 8], 0
+
+    ; Point the first 2 MiB entry at our table instead.
+    mov rax, low_page_table
+    or rax, PAGE_PRESENT | PAGE_WRITABLE
+    mov [BOOT_PD_ADDRESS], rax
+
+    ; The CPU caches page table entries. Writing cr3 empties that cache,
+    ; so it reads our new entries.
+    mov rax, cr3
+    mov cr3, rax
     ret
-
-; serial_write(rdi = text, rsi = length)
-serial_write:
-    test rsi, rsi
-    jz .done
-.next:
-    mov dx, COM1 + SERIAL_LINE_STATUS
-.wait:                          ; Wait until the port can take another byte.
-    in al, dx
-    test al, SERIAL_TX_EMPTY
-    jz .wait
-    mov dx, COM1 + SERIAL_DATA
-    mov al, [rdi]
-    out dx, al
-    inc rdi
-    dec rsi
-    jnz .next
-.done:
-    ret
-
-; platform_log(rdi = message, rsi = length): ArkPlatformApi.log.
-; Prints one line, like the Linux platform does.
-platform_log:
-    call serial_write
-    mov rdi, newline
-    mov rsi, 2
-    jmp serial_write            ; serial_write's ret returns to our caller.
 
 ; --- App memory ---------------------------------------------------------------
 
@@ -261,8 +250,6 @@ find_app_memory:
 
 section .rodata
 
-newline: db 13, 10              ; Go to the start of a new line.
-
 hello_message: db "ark os: hello"
 hello_message_length equ $ - hello_message
 
@@ -272,9 +259,16 @@ no_memory_message_length equ $ - no_memory_message
 app_returned_message: db "ark os: the app's update returned"
 app_returned_message_length equ $ - app_returned_message
 
-section .bss
+section .bss nobits alloc noexec write align=4096
 
-alignb 16
+; Page tables must start on a 4 KiB boundary.
+alignb PAGE_SIZE
+low_page_table: resb PAGE_SIZE  ; 512 entries of 8 bytes: the first 2 MiB.
+
+; A page that paging_init leaves out of the page tables. It sits right
+; below the stack, which grows down, so overflowing the stack faults here.
+alignb PAGE_SIZE
+stack_guard: resb PAGE_SIZE
 stack: resb STACK_SIZE
 stack_top:
 
