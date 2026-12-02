@@ -103,11 +103,18 @@ if [[ "$KERNEL_LANGUAGE" == "asm" ]]; then
     done
 
     echo "Building kernel (assembly)..."
-    nasm -f elf64 -g -F dwarf -I "$SRC/" "$SRC/kernel.asm" -o "$OUT/kernel.o"
+    # Every .asm file except the boot sector, which is built on its own below.
+    KERNEL_OBJECTS=()
+    for source in "$SRC"/*.asm; do
+        [[ "$(basename "$source")" == "boot.asm" ]] && continue
+        object="$OUT/$(basename "${source%.asm}").o"
+        nasm -f elf64 -g -F dwarf -I "$SRC/" "$source" -o "$object"
+        KERNEL_OBJECTS+=("$object")
+    done
     # Same linker script as the C kernel, so it lands at 0x10000 too.
-    # kernel.o goes first, so kernel_start is the first byte.
+    # It puts kernel_start (in .text.start) first, whatever the file order.
     "$LD" -m elf_x86_64 -T "$SRC/kernel.ld" -z noexecstack --build-id=none --no-warn-rwx-segments \
-        "$OUT/kernel.o" "${APP_OBJECTS[@]}" -o "$OUT/kernel.elf"
+        "${KERNEL_OBJECTS[@]}" "${APP_OBJECTS[@]}" -o "$OUT/kernel.elf"
 else
     echo "Building kernel (C)..."
     "$CC" "${KERNEL_CFLAGS[@]}" -Wall -Wextra -Wpedantic -g "${KERNEL_LDFLAGS[@]}" \
