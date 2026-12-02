@@ -27,12 +27,14 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     LD=x86_64-elf-ld
     OBJCOPY=x86_64-elf-objcopy
     OBJDUMP=x86_64-elf-objdump
+    NM=x86_64-elf-nm
     file_size() { stat -f %z "$1"; }
 else
     CC=gcc
     LD=ld
     OBJCOPY=objcopy
     OBJDUMP=objdump
+    NM=nm
     file_size() { stat -c %s "$1"; }
 fi
 
@@ -68,11 +70,44 @@ KERNEL_LDFLAGS=(-nostdlib -static -no-pie -Wl,--build-id=none
                 -T "$SRC/kernel.ld")
 
 if [[ "$KERNEL_LANGUAGE" == "asm" ]]; then
+    echo "Checking platform.inc against platform.h..."
+    # Each "NAME equ 8" line in platform.inc becomes "#define ASM_NAME 8",
+    # and platform_check.c fails to compile if any of them is wrong.
+    sed -n 's/^\([A-Z0-9_]*\)[[:space:]]*equ[[:space:]]*\([0-9]*\).*/#define ASM_\1 \2/p' \
+        "$SRC/platform.inc" > "$OUT/platform_layout.h"
+    "$CC" -std=c89 -Wall -Wextra -Wpedantic -Werror -Iinclude -I"$OUT" -fsyntax-only \
+        -ffreestanding -nostdinc -isystem "$($CC -print-file-name=include)" \
+        "$SRC/platform_check.c"
+
+    echo "Building app..."
+    # The app is linked straight into the kernel: there is no loader to open
+    # a .so file. Same freestanding rules as build.sh, plus what a kernel needs:
+    #   -fno-pic             fixed addresses, set by kernel.ld
+    #   -mno-red-zone        interrupts will write below the stack pointer
+    #   -fno-stack-protector the checks call a libc function we don't have
+    APP_FLAGS=(-std=c89 -Wall -Wextra -Wpedantic -g -O0 -Iinclude
+               -ffreestanding -nostdinc -isystem "$($CC -print-file-name=include)"
+               -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables
+               -mno-red-zone)
+    # (a while-read loop, not mapfile: macOS ships bash 3.2, which lacks it)
+    APP_SOURCES=()
+    while IFS= read -r source; do
+        APP_SOURCES+=("$source")
+    done < <(find src -path src/platform -prune -o -type f -name '*.c' -print | sort)
+    APP_OBJECTS=()
+    mkdir -p "$OUT/app"
+    for source in "${APP_SOURCES[@]}"; do
+        object="$OUT/app/$(basename "${source%.c}").o"
+        "$CC" "${APP_FLAGS[@]}" -c "$source" -o "$object"
+        APP_OBJECTS+=("$object")
+    done
+
     echo "Building kernel (assembly)..."
+    nasm -f elf64 -g -F dwarf -I "$SRC/" "$SRC/kernel.asm" -o "$OUT/kernel.o"
     # Same linker script as the C kernel, so it lands at 0x10000 too.
-    nasm -f elf64 -g -F dwarf "$SRC/kernel.asm" -o "$OUT/kernel.o"
-    "$LD" -m elf_x86_64 -T "$SRC/kernel.ld" -z noexecstack --build-id=none \
-        "$OUT/kernel.o" -o "$OUT/kernel.elf"
+    # kernel.o goes first, so kernel_start is the first byte.
+    "$LD" -m elf_x86_64 -T "$SRC/kernel.ld" -z noexecstack --build-id=none --no-warn-rwx-segments \
+        "$OUT/kernel.o" "${APP_OBJECTS[@]}" -o "$OUT/kernel.elf"
 else
     echo "Building kernel (C)..."
     "$CC" "${KERNEL_CFLAGS[@]}" -Wall -Wextra -Wpedantic -g "${KERNEL_LDFLAGS[@]}" \
@@ -93,6 +128,13 @@ KERNEL_SECTORS=$(( ($(file_size "$OUT/kernel.bin") + 511) / 512 ))
 # The kernel goes at 0x10000 and must stay below 0x80000 (BIOS data is above).
 if ((KERNEL_SECTORS > 896)); then
     echo "ERROR: kernel is $KERNEL_SECTORS sectors, the boot sector loads at most 896"
+    exit 1
+fi
+# The BSS (zeroed globals, like the stack) comes after the loaded bytes and
+# isn't in kernel.bin, so check where it ends too.
+KERNEL_END=$("$NM" "$OUT/kernel.elf" | awk '$3 == "kernel_bss_end" { print $1 }')
+if (( 16#$KERNEL_END > 0x80000 )); then
+    echo "ERROR: kernel ends at 0x$KERNEL_END, past 0x80000 where BIOS data starts"
     exit 1
 fi
 
